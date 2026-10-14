@@ -128,12 +128,16 @@ public:
         , measured_torque_name_(interface_name(target_, "torque"))
         , measured_velocity_name_(interface_name(target_, "velocity"))
         , measured_angle_name_(interface_name(target_, "angle")) {
+        round_trips_ = this->get_parameter_or("round_trips", round_trips_);
+
         if (!std::isfinite(interval_angle_) || interval_angle_ <= 0.0)
             throw std::runtime_error("interval_angle must be finite and positive");
         if (!std::isfinite(wait_time_s_) || wait_time_s_ <= 0.0)
             throw std::runtime_error("wait_time must be finite and positive");
         if (!std::isfinite(border_clip_) || border_clip_ < 0.0)
             throw std::runtime_error("border_clip must be finite and non-negative");
+        if (round_trips_ <= 0)
+            throw std::runtime_error("round_trips must be positive");
 
         position_pid_.kp = require_parameter<double>(*this, "position_kp");
         position_pid_.ki = require_parameter<double>(*this, "position_ki");
@@ -246,13 +250,11 @@ private:
 
         record_test_point();
 
-        const double next_setpoint = active_setpoint_ + interval_angle_;
-        if (next_setpoint > clipped_range_max_ + kRangeTolerance) {
+        if (!advance_test_sequence()) {
             finish_test_sequence();
             return;
         }
 
-        active_setpoint_ = next_setpoint;
         dwell_start_time_ = *timestamp_;
         position_pid_.reset();
         velocity_pid_.reset();
@@ -276,6 +278,16 @@ private:
             return false;
         }
 
+        point_count_ = static_cast<int>(std::llround(
+            (clipped_range_max_ - clipped_range_min_) / interval_angle_));
+        if (point_count_ < 1) {
+            RCLCPP_WARN(
+                get_logger(),
+                "interval_angle=%.6f rad is too large for clipped span=%.6f rad",
+                interval_angle_, clipped_range_max_ - clipped_range_min_);
+            return false;
+        }
+
         RCLCPP_INFO(
             get_logger(),
             "Measured mechanical limits continuous=[%.6f, %.6f] rad, wrapped=[%.6f, %.6f] rad, "
@@ -289,7 +301,7 @@ private:
             csv_writer_.write_row(
                 "update_count", "elapsed_s", control_torque_name_, measured_torque_name_,
                 measured_velocity_name_, measured_angle_name_, "imu_pitch_angle",
-                "imu_yaw_angle");
+                "imu_yaw_angle", "point_index", "approach_direction", "setpoint");
             csv_writer_.flush();
         } catch (const std::exception& exception) {
             const auto path_string = path.string();
@@ -302,7 +314,10 @@ private:
         current_csv_path_ = path;
         test_start_time_ = *timestamp_;
         dwell_start_time_ = *timestamp_;
-        active_setpoint_ = clipped_range_min_;
+        active_point_index_ = 0;
+        active_direction_ = 1;
+        round_trips_completed_ = 0;
+        active_setpoint_ = setpoint_for_point_index_(active_point_index_);
         test_setpoint_valid_ = true;
         test_active_ = true;
         position_pid_.reset();
@@ -315,15 +330,47 @@ private:
         return true;
     }
 
+    double setpoint_for_point_index_(int point_index) const {
+        return clipped_range_min_ + static_cast<double>(point_index) * interval_angle_;
+    }
+
+    bool advance_test_sequence() {
+        if (active_direction_ > 0) {
+            if (active_point_index_ < point_count_) {
+                ++active_point_index_;
+            } else {
+                active_direction_ = -1;
+                --active_point_index_;
+            }
+        } else {
+            if (active_point_index_ > 0) {
+                --active_point_index_;
+            } else {
+                ++round_trips_completed_;
+                if (round_trips_completed_ >= round_trips_)
+                    return false;
+
+                active_direction_ = 1;
+                ++active_point_index_;
+            }
+        }
+
+        active_setpoint_ = setpoint_for_point_index_(active_point_index_);
+        return true;
+    }
+
     void record_test_point() {
         const double elapsed_s =
             std::max(0.0, std::chrono::duration<double>(*timestamp_ - test_start_time_).count());
 
         const auto [imu_yaw, imu_pitch] = imu_yaw_pitch();
+        const bool is_boundary = active_point_index_ == 0 || active_point_index_ == point_count_;
+        const int approach_direction = is_boundary ? 0 : active_direction_;
 
         csv_writer_.write_row(
             *update_count_, elapsed_s, *control_torque_, *measured_torque_, *measured_velocity_,
-            current_wrapped_angle_, imu_pitch, imu_yaw);
+            current_wrapped_angle_, imu_pitch, imu_yaw, active_point_index_, approach_direction,
+            wrap_to_pi(active_setpoint_));
         csv_writer_.flush();
     }
 
@@ -384,6 +431,7 @@ private:
     const double wait_time_s_;
     const std::chrono::duration<double> wait_duration_;
     const double border_clip_;
+    int round_trips_ = 1;
 
     const std::string control_torque_name_;
     const std::string measured_torque_name_;
@@ -419,6 +467,10 @@ private:
     double active_setpoint_ = 0.0;
     bool test_setpoint_valid_ = false;
     bool test_active_ = false;
+    int point_count_ = 0;
+    int active_point_index_ = 0;
+    int active_direction_ = 1;
+    int round_trips_completed_ = 0;
     double clipped_range_min_ = 0.0;
     double clipped_range_max_ = 0.0;
     Clock::time_point test_start_time_{};

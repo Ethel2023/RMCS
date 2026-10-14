@@ -582,8 +582,10 @@ def fit_ode_angle_graybox(
     ode_max_nfev: int,
     fixed_gravity_gain: float | None,
     fixed_gravity_phase: float | None,
+    segments: list[OdeSegment] | None = None,
 ) -> GrayboxFitResult:
-    segments = build_ode_segments(elapsed, angle, velocity, tau_ff, shooting_window, dt)
+    if segments is None:
+        segments = build_ode_segments(elapsed, angle, velocity, tau_ff, shooting_window, dt)
     if not segments:
         raise ValueError("Too few samples remain to build ODE shooting segments.")
 
@@ -762,6 +764,61 @@ def print_warnings(result: GrayboxFitResult) -> None:
         print(f"  - {item}")
 
 
+def prepare_group(
+    group_rows: list[dict[str, str]],
+    columns: dict[str, str],
+    args: argparse.Namespace,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    elapsed = np.array([float(row[columns["elapsed_s"]]) for row in group_rows], dtype=float)
+    angle = np.array([float(row[columns["angle"]]) for row in group_rows], dtype=float)
+    velocity = np.array([float(row[columns["velocity"]]) for row in group_rows], dtype=float)
+    control_torque = np.array(
+        [float(row[columns["control_torque"]]) for row in group_rows], dtype=float
+    )
+    measured_torque = np.array([float(row[columns["torque"]]) for row in group_rows], dtype=float)
+
+    if elapsed.size <= args.window_length:
+        raise ValueError("Too few samples in one sweep segment for the requested window length.")
+
+    dt = float(np.median(np.diff(elapsed)))
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError("Failed to determine a valid time step from elapsed_s.")
+
+    velocity_smooth = savitzky_golay(
+        velocity, dt, args.window_length, args.poly_order, deriv=0
+    )
+    acceleration = savitzky_golay(
+        velocity, dt, args.window_length, args.poly_order, deriv=1
+    )
+
+    half_window = args.window_length // 2
+    center_slice = slice(half_window, elapsed.size - half_window)
+    elapsed_valid = elapsed[center_slice]
+    angle_valid = np.unwrap(angle[center_slice])
+    velocity_valid = velocity_smooth
+    acceleration_valid = acceleration
+    control_valid = control_torque[center_slice]
+    measured_valid = measured_torque[center_slice]
+
+    mask = np.ones_like(elapsed_valid, dtype=bool)
+    if args.trim_start > 0.0:
+        mask &= elapsed_valid >= args.trim_start
+    if args.trim_end > 0.0:
+        mask &= elapsed_valid <= elapsed_valid[-1] - args.trim_end
+
+    if int(np.count_nonzero(mask)) < 10:
+        raise ValueError("Too few samples remain after trimming one sweep segment.")
+
+    return (
+        elapsed_valid[mask],
+        angle_valid[mask],
+        velocity_valid[mask],
+        acceleration_valid[mask],
+        control_valid[mask],
+        measured_valid[mask],
+    )
+
+
 def main() -> int:
     args = parse_args()
     validate_args(args)
@@ -773,44 +830,32 @@ def main() -> int:
     target = args.target if args.target is not None else infer_target(fieldnames)
     columns = require_columns(fieldnames, target)
 
-    elapsed = np.array([float(row[columns["elapsed_s"]]) for row in rows], dtype=float)
-    angle = np.array([float(row[columns["angle"]]) for row in rows], dtype=float)
-    velocity = np.array([float(row[columns["velocity"]]) for row in rows], dtype=float)
-    control_torque = np.array([float(row[columns["control_torque"]]) for row in rows], dtype=float)
-    measured_torque = np.array([float(row[columns["torque"]]) for row in rows], dtype=float)
-
-    if elapsed.size <= args.window_length:
-        raise ValueError("Too few samples for the requested Savitzky-Golay window length.")
-
-    dt = float(np.median(np.diff(elapsed)))
+    elapsed_all = np.array([float(row[columns["elapsed_s"]]) for row in rows], dtype=float)
+    dt = float(np.median(np.diff(elapsed_all)))
     if not math.isfinite(dt) or dt <= 0.0:
         raise ValueError("Failed to determine a valid time step from elapsed_s.")
 
-    half_window = args.window_length // 2
-    velocity_smooth = savitzky_golay(
-        velocity, dt, args.window_length, args.poly_order, deriv=0
-    )
+    if "segment_index" in fieldnames:
+        segment_indices: list[int] = []
+        for row in rows:
+            value = int(float(row["segment_index"]))
+            if value not in segment_indices:
+                segment_indices.append(value)
+        row_groups: list[list[dict[str, str]]] = [
+            [row for row in rows if int(float(row["segment_index"])) == index]
+            for index in segment_indices
+        ]
+    else:
+        row_groups = [rows]
 
-    center_slice = slice(half_window, elapsed.size - half_window)
-    elapsed_valid = elapsed[center_slice]
-    angle_valid = np.unwrap(angle[center_slice])
-    control_torque_valid = control_torque[center_slice]
-    measured_torque_valid = measured_torque[center_slice]
+    prepared_groups = [prepare_group(group, columns, args) for group in row_groups]
 
-    mask = np.ones_like(elapsed_valid, dtype=bool)
-    if args.trim_start > 0.0:
-        mask &= elapsed_valid >= args.trim_start
-    if args.trim_end > 0.0:
-        mask &= elapsed_valid <= elapsed_valid[-1] - args.trim_end
-
-    if int(np.count_nonzero(mask)) < 10:
-        raise ValueError("Too few samples remain after trimming.")
-
-    elapsed_fit = elapsed_valid[mask]
-    angle_fit = angle_valid[mask]
-    velocity_fit = velocity_smooth[mask]
-    control_torque_fit = control_torque_valid[mask]
-    measured_torque_fit = measured_torque_valid[mask]
+    elapsed_fit = np.concatenate([group[0] for group in prepared_groups])
+    angle_fit = np.concatenate([group[1] for group in prepared_groups])
+    velocity_fit = np.concatenate([group[2] for group in prepared_groups])
+    acceleration_fit = np.concatenate([group[3] for group in prepared_groups])
+    control_torque_fit = np.concatenate([group[4] for group in prepared_groups])
+    measured_torque_fit = np.concatenate([group[5] for group in prepared_groups])
 
     primary_signal = (
         control_torque_fit if args.input_signal == "control_torque" else measured_torque_fit
@@ -824,10 +869,6 @@ def main() -> int:
     )
 
     if args.fit_mode == "linear":
-        acceleration = savitzky_golay(
-            velocity, dt, args.window_length, args.poly_order, deriv=1
-        )
-        acceleration_fit = acceleration[mask]
         fit_function = fit_linear_graybox
         fit_kwargs: dict[str, float] = {}
         if args.fixed_gravity_gain is not None:
@@ -862,6 +903,37 @@ def main() -> int:
             **fit_kwargs,
         )
     else:
+        primary_segments: list[OdeSegment] = []
+        reference_segments: list[OdeSegment] = []
+        for group in prepared_groups:
+            group_elapsed, group_angle, group_velocity, _, group_control, group_measured = group
+            primary_tau = (
+                group_control if args.input_signal == "control_torque" else group_measured
+            )
+            reference_tau = (
+                group_measured if args.input_signal == "control_torque" else group_control
+            )
+            primary_segments.extend(
+                build_ode_segments(
+                    group_elapsed,
+                    group_angle,
+                    group_velocity,
+                    primary_tau,
+                    args.shooting_window,
+                    dt,
+                )
+            )
+            reference_segments.extend(
+                build_ode_segments(
+                    group_elapsed,
+                    group_angle,
+                    group_velocity,
+                    reference_tau,
+                    args.shooting_window,
+                    dt,
+                )
+            )
+
         primary_fit = fit_ode_angle_graybox(
             elapsed_fit,
             angle_fit,
@@ -876,6 +948,7 @@ def main() -> int:
             args.ode_max_nfev,
             args.fixed_gravity_gain,
             args.fixed_gravity_phase,
+            primary_segments,
         )
         reference_fit = fit_ode_angle_graybox(
             elapsed_fit,
@@ -891,6 +964,7 @@ def main() -> int:
             args.ode_max_nfev,
             args.fixed_gravity_gain,
             args.fixed_gravity_phase,
+            reference_segments,
         )
 
     print(f"CSV: {args.csv_path}")

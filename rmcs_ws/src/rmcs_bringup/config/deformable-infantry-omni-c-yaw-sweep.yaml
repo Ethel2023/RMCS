@@ -1,0 +1,100 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DeformableInfantryOmniC -> deformable_infantry
+      - rmcs_core::referee::Status -> referee_status
+      - rmcs_core::controller::chassis::DeformableChassis -> chassis_controller
+      - rmcs_core::controller::chassis::ChassisPowerController -> chassis_power_controller
+      - rmcs_core::controller::pid::PidController -> pitch_angle_hold_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_hold_controller
+      - rmcs_core::controller::identification::SweptFrequencyController -> yaw_sweep
+      - rmcs_core::debug::ValueCollector -> yaw_sweep_collector
+
+deformable_infantry:
+  ros__parameters:
+    serial_filter_bottom_board: "AF-C1C3-DFE8-40A8-FC4B-B853-6ED7-AC9F-1DED"
+    serial_filter_top_board: "AF-ABAC-786D-1B53-99F6-00A2-42A6-AA95-9D69"
+    chassis_radius: 0.2341741
+    rod_length: 0.140
+    yaw_motor_zero_point: 38910
+    pitch_motor_zero_point: 7093
+
+chassis_controller:
+  ros__parameters:
+    min_angle: 8.0
+    max_angle: 59.0
+    active_suspension_enable: true
+    wireless_charging_offset_deg: 135.0
+    wireless_charging_speed_limit: 0.6
+    wireless_charging_angular_velocity_limit: 10.0
+
+pitch_angle_hold_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/angle
+    setpoint: 0.0
+    control: /pitch_hold/velocity_ref
+    kp: 35.0
+    ki: 0.02
+    kd: 0.3
+    integral_min: -0.5
+    integral_max: 0.5
+    integral_split_min: -1.0e6
+    integral_split_max: 1.0e6
+    output_min: -100.0
+    output_max: 100.0
+
+pitch_velocity_hold_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /pitch_hold/velocity_ref
+    control: /gimbal/pitch/control_torque
+    kp: 2.0
+    ki: 0.0
+    kd: 0.0
+    integral_min: -1.0e6
+    integral_max: 1.0e6
+    integral_split_min: -1.0e6
+    integral_split_max: 1.0e6
+    output_min: -3.5
+    output_max: 3.5
+
+yaw_sweep:
+  ros__parameters:
+    target: /gimbal/yaw
+    sweep: true
+
+    pid: true
+    setpoint: 0.0
+    logarithmic: true
+    dc_offset: 0.0
+    start_freq: 0.2
+    end_freq: 5.0
+    duration: 30.0
+    amplitudes: [1.6, 2.0]
+    bidirectional: true
+    segment_gap: 0.5
+    position_kp: 0.35
+    position_ki: 0.0
+    position_kd: 0.0
+    position_output_min: -2.0
+    position_output_max: 2.0
+    velocity_kp: 0.12
+    velocity_ki: 0.0
+    velocity_kd: 0.0
+    velocity_output_min: -3.0
+    velocity_output_max: 3.0
+
+yaw_sweep_collector:
+  ros__parameters:
+
+    csv_path: "/tmp/yaw_sweep_<timestamp>.csv"
+    signals:
+      - /gimbal/yaw/control_torque
+      - /gimbal/yaw/torque
+      - /gimbal/yaw/velocity
+      - /gimbal/yaw/velocity_imu
+      - /gimbal/yaw/angle
+      - /gimbal/pitch/angle
+    write_interval: 1
+    flush_interval: 100

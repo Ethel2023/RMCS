@@ -8,6 +8,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/logging.hpp>
@@ -138,6 +139,8 @@ public:
         , pid_enabled_(parameter_or_declare(*this, "pid", false))
         , logarithmic_(parameter_or_declare(*this, "logarithmic", false))
         , dc_offset_(parameter_or_declare(*this, "dc_offset", 0.0))
+        , bidirectional_(parameter_or_declare(*this, "bidirectional", false))
+        , segment_gap_s_(parameter_or_declare(*this, "segment_gap", 0.5))
         , control_torque_name_(interface_name(target_, "control_torque"))
         , measured_torque_name_(interface_name(target_, "torque"))
         , measured_velocity_name_(interface_name(target_, "velocity"))
@@ -146,7 +149,12 @@ public:
             start_freq_ = require_parameter<double>(*this, "start_freq");
             end_freq_ = require_parameter<double>(*this, "end_freq");
             sweep_duration_s_ = require_parameter<double>(*this, "duration");
-            amplitude_ = require_parameter<double>(*this, "amplitude");
+
+            if (has_parameter("amplitudes")) {
+                amplitudes_ = get_parameter("amplitudes").as_double_array();
+            } else {
+                amplitudes_.push_back(require_parameter<double>(*this, "amplitude"));
+            }
 
             if (!std::isfinite(start_freq_) || start_freq_ < 0.0)
                 throw std::runtime_error("start_freq must be finite and non-negative");
@@ -154,8 +162,14 @@ public:
                 throw std::runtime_error("end_freq must be finite and non-negative");
             if (!std::isfinite(sweep_duration_s_) || sweep_duration_s_ <= 0.0)
                 throw std::runtime_error("duration must be finite and positive");
-            if (!std::isfinite(amplitude_))
-                throw std::runtime_error("amplitude must be finite");
+            if (!std::isfinite(segment_gap_s_) || segment_gap_s_ < 0.0)
+                throw std::runtime_error("segment_gap must be finite and non-negative");
+            if (amplitudes_.empty())
+                throw std::runtime_error("amplitudes must not be empty");
+            for (const double value : amplitudes_) {
+                if (!std::isfinite(value))
+                    throw std::runtime_error("amplitudes entries must be finite");
+            }
             if (logarithmic_ && (start_freq_ <= 0.0 || end_freq_ <= 0.0))
                 throw std::runtime_error(
                     "logarithmic sweep requires positive start_freq and end_freq");
@@ -236,6 +250,11 @@ public:
 private:
     static constexpr double nan_ = std::numeric_limits<double>::quiet_NaN();
 
+    struct SweepSegment {
+        double amplitude;
+        int direction;
+    };
+
     bool should_start_sweep(
         rmcs_msgs::Switch current_switch_left, rmcs_msgs::Switch current_switch_right) const {
         using rmcs_msgs::Switch;
@@ -263,13 +282,15 @@ private:
 
     void start_sweep() {
         finish_sweep();
+        build_sweep_segments();
 
         const auto path = build_csv_path();
         try {
             csv_writer_.open(path);
             csv_writer_.write_row(
                 "update_count", "elapsed_s", "pid_output", "sweep_output", control_torque_name_,
-                measured_torque_name_, measured_velocity_name_, measured_angle_name_);
+                measured_torque_name_, measured_velocity_name_, measured_angle_name_,
+                "segment_index", "direction", "amplitude");
         } catch (const std::exception& exception) {
             const auto path_string = path.string();
             RCLCPP_ERROR(
@@ -280,6 +301,10 @@ private:
 
         sweep_active_ = true;
         sweep_start_time_ = *timestamp_;
+        segment_index_ = 0;
+        segment_start_time_ = *timestamp_;
+        amplitude_ = segments_[segment_index_].amplitude;
+        direction_ = segments_[segment_index_].direction;
         next_flush_time_ =
             sweep_start_time_ + std::chrono::duration_cast<Clock::duration>(kFlushInterval);
         current_csv_path_ = path;
@@ -302,15 +327,46 @@ private:
 
         current_csv_path_.clear();
         sweep_active_ = false;
+        segments_.clear();
+        segment_index_ = 0;
     }
 
-    double calculate_sweep_output(bool& sweep_finished) const {
-        const double elapsed_s =
-            std::max(0.0, std::chrono::duration<double>(*timestamp_ - sweep_start_time_).count());
-        const double clamped_elapsed_s = std::clamp(elapsed_s, 0.0, sweep_duration_s_);
-        sweep_finished = elapsed_s >= sweep_duration_s_;
-        return chirp_output(
-            clamped_elapsed_s, start_freq_, end_freq_, sweep_duration_s_, amplitude_, logarithmic_);
+    void build_sweep_segments() {
+        segments_.clear();
+        for (const double base_amplitude : amplitudes_) {
+            segments_.push_back({base_amplitude, 1});
+            if (bidirectional_)
+                segments_.push_back({base_amplitude, -1});
+        }
+    }
+
+    double calculate_sweep_output(bool& sweep_finished) {
+        const double segment_elapsed_s = std::max(
+            0.0, std::chrono::duration<double>(*timestamp_ - segment_start_time_).count());
+
+        if (segment_elapsed_s < sweep_duration_s_) {
+            sweep_finished = false;
+            return chirp_output(
+                segment_elapsed_s, start_freq_, end_freq_, sweep_duration_s_, amplitude_,
+                logarithmic_);
+        }
+
+        if (segment_elapsed_s < sweep_duration_s_ + segment_gap_s_) {
+            sweep_finished = false;
+            return 0.0;
+        }
+
+        if (segment_index_ + 1 >= segments_.size()) {
+            sweep_finished = true;
+            return 0.0;
+        }
+
+        ++segment_index_;
+        segment_start_time_ = *timestamp_;
+        amplitude_ = segments_[segment_index_].amplitude;
+        direction_ = segments_[segment_index_].direction;
+        sweep_finished = false;
+        return 0.0;
     }
 
     void log_sample(double pid_output, double sweep_output, double control_output) {
@@ -319,7 +375,7 @@ private:
 
         csv_writer_.write_row(
             *update_count_, elapsed_s, pid_output, sweep_output, control_output, *measured_torque_,
-            *measured_velocity_, *measured_angle_);
+            *measured_velocity_, *measured_angle_, segment_index_, direction_, amplitude_);
 
         if (*timestamp_ >= next_flush_time_) {
             csv_writer_.flush();
@@ -341,6 +397,8 @@ private:
     const bool pid_enabled_;
     const bool logarithmic_;
     const double dc_offset_;
+    const bool bidirectional_;
+    const double segment_gap_s_;
 
     const std::string control_torque_name_;
     const std::string measured_torque_name_;
@@ -351,6 +409,11 @@ private:
     double end_freq_ = 0.0;
     double sweep_duration_s_ = 0.0;
     double amplitude_ = 0.0;
+    std::vector<double> amplitudes_;
+    std::vector<SweepSegment> segments_;
+    size_t segment_index_ = 0;
+    int direction_ = 1;
+    Clock::time_point segment_start_time_{};
 
     InputInterface<std::size_t> update_count_;
     InputInterface<Clock::time_point> timestamp_;

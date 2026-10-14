@@ -1,0 +1,137 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DeformableInfantryOmniC -> deformable_infantry
+      - rmcs_core::referee::Status -> referee_status
+      # 底盘锁死：只保留底盘状态/功率组件，不挂悬挂、轮组和关节控制器。
+      - rmcs_core::controller::chassis::DeformableChassis -> chassis_controller
+      - rmcs_core::controller::chassis::ChassisPowerController -> chassis_power_controller
+      - rmcs_core::controller::pid::PidController -> pitch_angle_hold_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_hold_controller
+      - rmcs_core::controller::identification::StepTestController -> yaw_step
+      - rmcs_core::debug::ValueCollector -> yaw_step_collector
+
+deformable_infantry:
+  ros__parameters:
+    serial_filter_bottom_board: "AF-C1C3-DFE8-40A8-FC4B-B853-6ED7-AC9F-1DED"
+    serial_filter_top_board: "AF-ABAC-786D-1B53-99F6-00A2-42A6-AA95-9D69"
+    chassis_radius: 0.2341741
+    rod_length: 0.140
+    yaw_motor_zero_point: 38910
+    pitch_motor_zero_point: 7093
+
+chassis_controller:
+  ros__parameters:
+    min_angle: 8.0
+    max_angle: 59.0
+    active_suspension_enable: true
+    wireless_charging_offset_deg: 135.0
+    wireless_charging_speed_limit: 0.6
+    wireless_charging_angular_velocity_limit: 10.0
+
+pitch_angle_hold_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/angle
+    setpoint: 0.0
+    control: /pitch_hold/velocity_ref
+    kp: 35.0
+    ki: 0.02
+    kd: 0.3
+    integral_min: -0.5
+    integral_max: 0.5
+    integral_split_min: -1.0e6
+    integral_split_max: 1.0e6
+    output_min: -100.0
+    output_max: 100.0
+
+pitch_velocity_hold_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /pitch_hold/velocity_ref
+    control: /gimbal/pitch/control_torque
+    kp: 2.0
+    ki: 0.0
+    kd: 0.0
+    integral_min: -1.0e6
+    integral_max: 1.0e6
+    integral_split_min: -1.0e6
+    integral_split_max: 1.0e6
+    output_min: -3.5
+    output_max: 3.5
+
+yaw_step:
+  ros__parameters:
+    target: /gimbal/yaw
+
+    # 每个 step_setpoint 都会从 initial_setpoint 跳过去，停留后自动回零，
+    # 然后执行下一个 setpoint。一次触发即可覆盖多组角度。
+    initial_setpoint: 0.0
+    step_setpoints:
+      - 0.0872665  # +5 deg
+      - -0.0872665 # -5 deg
+      - 0.2617994  # +15 deg
+      - -0.2617994 # -15 deg
+      - 0.5235988  # +30 deg
+      - -0.5235988 # -30 deg
+    initial_hold_time: 2.0
+    step_hold_time: 5.0
+    reset_hold_time: 3.0
+    homing_tolerance: 0.08
+    homing_settle_time: 1.5
+
+    # 第二组调优增益：降低阶跃初始力矩，避免 5 度阶跃就输出饱和。
+    position_kp: 6.0
+    position_ki: 0.0
+    position_kd: 0.0
+    position_integral_min: -1.0e6
+    position_integral_max: 1.0e6
+    position_integral_split_min: -1.0e6
+    position_integral_split_max: 1.0e6
+    position_output_min: -100.0
+    position_output_max: 100.0
+
+    velocity_kp: 4.5
+    velocity_ki: 0.20
+    velocity_kd: 0.0
+    velocity_integral_min: -5.0
+    velocity_integral_max: 5.0
+    velocity_integral_split_min: -1.0e6
+    velocity_integral_split_max: 1.0e6
+    velocity_output_min: -4.0
+    velocity_output_max: 4.0
+
+    # 自动回零阶段使用更保守的低速 PID，避免从任意角度猛冲。
+    homing_position_kp: 1.5
+    homing_position_ki: 0.5
+    homing_position_kd: 0.0
+    homing_position_integral_min: -0.5
+    homing_position_integral_max: 0.5
+    homing_position_integral_split_min: -1.0e6
+    homing_position_integral_split_max: 1.0e6
+    homing_position_output_min: -0.8
+    homing_position_output_max: 0.8
+
+    homing_velocity_kp: 0.3
+    homing_velocity_ki: 2.0
+    homing_velocity_kd: 0.0
+    homing_velocity_integral_min: -0.5
+    homing_velocity_integral_max: 0.5
+    homing_velocity_integral_split_min: -1.0e6
+    homing_velocity_integral_split_max: 1.0e6
+    homing_velocity_output_min: -1.0
+    homing_velocity_output_max: 1.0
+
+yaw_step_collector:
+  ros__parameters:
+    # 远程部署容器没有 /workspaces/RMCS，统一写到远程 /tmp。
+    csv_path: "/tmp/yaw_step_<timestamp>.csv"
+    signals:
+      - /gimbal/yaw/control_torque
+      - /gimbal/yaw/torque
+      - /gimbal/yaw/velocity
+      - /gimbal/yaw/velocity_imu
+      - /gimbal/yaw/angle
+      - /gimbal/pitch/angle
+    write_interval: 1
+    flush_interval: 100
